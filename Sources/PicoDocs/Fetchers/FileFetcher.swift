@@ -59,39 +59,100 @@ open class FileFetcher: FetcherProtocol {
     
     private func downloadFromCloud(progressHandler: (@Sendable (Progress) -> Void)?) async throws {
         try FileManager.default.startDownloadingUbiquitousItem(at: self.url)
-        
-        await withCheckedContinuation { continuation in
-            let query = NSMetadataQuery()
-            query.predicate = NSPredicate(format: "%K == %@", NSMetadataItemURLKey, url as NSURL)
-            query.searchScopes = [NSMetadataQueryUbiquitousDocumentsScope]
-            
-            NotificationCenter.default.addObserver(forName: .NSMetadataQueryDidUpdate, object: query, queue: .main) { [weak query, progressHandler] _ in
-                guard let query = query else { return }
-                query.disableUpdates()
-                //                defer { query.enableUpdates() }
-                
-                guard let item = query.results.first as? NSMetadataItem else { return }
-                
-                // Report progress
-                if let percentDownloaded = item.value(forAttribute: NSMetadataUbiquitousItemPercentDownloadedKey) as? Double {
-                    let progress = Progress(totalUnitCount: 100)
-                    progress.completedUnitCount = Int64(percentDownloaded)
-                    Task { @MainActor [progressHandler] in
-                        progressHandler?(progress)
-                    }
-                    query.enableUpdates()
-                }
-                
-                // Check if download is complete
-                if item.value(forAttribute: NSMetadataUbiquitousItemDownloadingStatusKey) as? String == NSMetadataUbiquitousItemDownloadingStatusCurrent {
-                    query.stop()
-                    continuation.resume()
-                } else {
-                    query.enableUpdates()
-                }
+
+        try await UbiquitousDownloadMonitor(url: url, progressHandler: progressHandler).wait()
+    }
+}
+
+@MainActor
+private final class UbiquitousDownloadMonitor {
+    private let url: URL
+    private let progressHandler: (@Sendable (Progress) -> Void)?
+    private let query = NSMetadataQuery()
+    private var observers: [NSObjectProtocol] = []
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var timeoutTask: Task<Void, Never>?
+
+    init(url: URL, progressHandler: (@Sendable (Progress) -> Void)?) {
+        self.url = url
+        self.progressHandler = progressHandler
+    }
+
+    func wait(timeout: Duration = .seconds(60)) async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                self.continuation = continuation
+                self.configureQuery(timeout: timeout)
+                self.query.start()
             }
-            
-            query.start()
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.finish(with: .failure(CancellationError()))
+            }
         }
+    }
+
+    private func configureQuery(timeout: Duration) {
+        query.predicate = NSPredicate(format: "%K == %@", NSMetadataItemURLKey, url as NSURL)
+        query.searchScopes = [NSMetadataQueryUbiquitousDocumentsScope]
+
+        observers = [
+            NotificationCenter.default.addObserver(forName: .NSMetadataQueryDidUpdate, object: query, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleQueryUpdate()
+                }
+            },
+            NotificationCenter.default.addObserver(forName: .NSMetadataQueryDidFinishGathering, object: query, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleQueryUpdate()
+                }
+            },
+        ]
+
+        timeoutTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: timeout)
+            } catch {
+                return
+            }
+
+            self?.finish(with: .failure(URLError(.timedOut)))
+        }
+    }
+
+    private func handleQueryUpdate() {
+        guard continuation != nil else { return }
+
+        query.disableUpdates()
+        defer {
+            if continuation != nil {
+                query.enableUpdates()
+            }
+        }
+
+        guard let item = query.results.first as? NSMetadataItem else { return }
+
+        if let percentDownloaded = item.value(forAttribute: NSMetadataUbiquitousItemPercentDownloadedKey) as? Double {
+            let progress = Progress(totalUnitCount: 100)
+            progress.completedUnitCount = Int64(percentDownloaded)
+            progressHandler?(progress)
+        }
+
+        if item.value(forAttribute: NSMetadataUbiquitousItemDownloadingStatusKey) as? String == NSMetadataUbiquitousItemDownloadingStatusCurrent {
+            finish(with: .success(()))
+        }
+    }
+
+    private func finish(with result: Result<Void, Error>) {
+        guard let continuation else { return }
+
+        self.continuation = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        query.stop()
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers.removeAll()
+
+        continuation.resume(with: result)
     }
 }

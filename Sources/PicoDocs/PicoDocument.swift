@@ -97,7 +97,7 @@ public class PicoDocument {
     // MARK: - Children and parent
     
     /// Reference to the parent document if this is a child document
-    public var parent: PicoDocument?
+    public weak var parent: PicoDocument?
     
     /// Array of child documents if this document contains other documents
     public var children: [PicoDocument]?
@@ -140,7 +140,7 @@ extension PicoDocument: Equatable {
 /// Conformance to Hashable protocol
 extension PicoDocument: Hashable {
     nonisolated public func hash(into hasher: inout Hasher) {
-        hasher.combine(id)
+        hasher.combine(originURL)
     }
 }
 

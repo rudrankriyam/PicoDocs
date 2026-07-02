@@ -77,26 +77,44 @@ public class Readability: NSObject {
     }
     
     private func load(_ source: Source) async throws {
-        return try await withCheckedThrowingContinuation { continuation in
-            self.continuation = continuation
-            switch source {
-            case .url(let url):
-                self.webView.load(.init(url: url))
-            case .htmlString(let htmlString):
-                self.webView.loadHTMLString(htmlString, baseURL: nil)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                self.continuation = continuation
+                switch source {
+                case .url(let url):
+                    self.webView.load(.init(url: url))
+                case .htmlString(let htmlString):
+                    self.webView.loadHTMLString(htmlString, baseURL: nil)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.finishLoading(with: .failure(CancellationError()))
             }
         }
+    }
+
+    private func finishLoading(with result: Result<Void, Error>) {
+        guard let continuation else { return }
+
+        self.continuation = nil
+        webView.stopLoading()
+        continuation.resume(with: result)
     }
 }
 
 extension Readability: WKNavigationDelegate {
     
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        continuation?.resume(returning: ())
+        finishLoading(with: .success(()))
     }
     
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        continuation?.resume(throwing: error)
+        finishLoading(with: .failure(error))
+    }
+
+    public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        finishLoading(with: .failure(error))
     }
 }
 
