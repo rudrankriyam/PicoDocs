@@ -57,7 +57,7 @@ struct Parser {
             
         } else if utType.conforms(to: .webArchive) {
             
-            #if os(iOS)
+            #if !os(macOS)
             throw PicoDocsError.documentTypeNotSupported
             #else
             
